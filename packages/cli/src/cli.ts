@@ -2,11 +2,15 @@
 import { parseArgs } from 'node:util';
 import { Keypair, StrKey, TransactionBuilder } from '@stellar/stellar-sdk';
 import {
+  EscrowClient,
   StreamsClient,
   assetContractId,
+  type CreateEscrowResult,
   type SimulationResult,
+  type StreamsClientOptions,
   type WriteResult,
 } from '@stellar-starter-kit/sdk';
+import type { ContractId } from '@stellar-starter-kit/types';
 import {
   resolveContractId,
   resolveNetwork,
@@ -16,6 +20,9 @@ import {
   UsageError,
 } from './config.js';
 import {
+  assertAccountAddress,
+  assertContractAddress,
+  assertFutureDeadline,
   assertSchedule,
   formatResolvedConfig,
   jsonReplacer,
@@ -27,13 +34,15 @@ const USAGE = `Usage: streams <command> [options]
 Commands:
   config [--json] [options]
   create --recipient <G...> --amount <base units> --end <time> [options]
+  escrow-create --payee <G...> --arbiter <G...> --token <C...> \\
+    --amount <base units> --deadline <time> [options]
   show <stream-id> [options]
   withdraw <stream-id> [options]
   cancel <stream-id> [options]
 
 Options:
   --network <local|testnet|mainnet>  Network to use (default: testnet)
-  --contract-id <C...>               Stream contract id (default: $STREAMS_CONTRACT_ID)
+  --contract-id <C...>               Stream or escrow contract id (default: $STREAMS_CONTRACT_ID)
   --secret-key <S...>                Signing key (default: $STREAMS_SECRET_KEY)
   --dry-run                          Simulate and print the transaction without submitting
   --json                             Print config as JSON (config command only)
@@ -49,6 +58,13 @@ create options:
   --label <text>        Optional stream label
   --reference <text>    Optional external reference
 
+escrow-create options:
+  --payee <G...>      Payee account address (required)
+  --arbiter <G...>    Arbiter account address (required)
+  --token <C...>      Token contract id (required)
+  --amount <number>   Amount in the token's smallest unit (required)
+  --deadline <time>   Deadline as unix seconds or ISO 8601 in the future (required)
+
 Examples:
   streams config
   streams config --json
@@ -57,6 +73,9 @@ Examples:
   streams show 1 --network testnet
   streams withdraw 1 --dry-run
   streams cancel 1 --dry-run
+  STREAMS_CONTRACT_ID=C... STREAMS_SECRET_KEY=S... streams escrow-create \\
+    --payee G... --arbiter G... --token C... \\
+    --amount 10000000 --deadline 2026-12-31T00:00:00Z
 `;
 
 const OPTIONS = {
@@ -74,6 +93,9 @@ const OPTIONS = {
   token: { type: 'string' },
   label: { type: 'string' },
   reference: { type: 'string' },
+  payee: { type: 'string' },
+  arbiter: { type: 'string' },
+  deadline: { type: 'string' },
 } as const;
 
 type CliValues = {
@@ -104,6 +126,7 @@ export async function runCli(argv: string[] = process.argv.slice(2)): Promise<nu
     }
     if (command === 'config') return config(values, args);
     if (command === 'create') return await create(values);
+    if (command === 'escrow-create') return await escrowCreate(values);
     if (command === 'show') return await show(values, requireStreamId(args));
     if (command === 'withdraw') return await withdraw(values, requireStreamId(args));
     if (command === 'cancel') return await cancel(values, requireStreamId(args));
@@ -166,6 +189,42 @@ async function create(values: CliValues): Promise<number> {
   return 0;
 }
 
+async function escrowCreate(values: CliValues): Promise<number> {
+  // Validate every input before resolving the network or signing key, so a bad
+  // argument never reaches the RPC or opens a wallet prompt.
+  const payee = requireOption(values.payee, '--payee');
+  const arbiter = requireOption(values.arbiter, '--arbiter');
+  const token = requireOption(values.token, '--token');
+  const amount = parseAmount(requireOption(values.amount, '--amount'));
+  const deadline = parseTimestamp(requireOption(values.deadline, '--deadline'));
+
+  assertAccountAddress(payee, 'payee');
+  assertAccountAddress(arbiter, 'arbiter');
+  assertContractAddress(token, 'token');
+  assertFutureDeadline(deadline);
+
+  const { client, keypair, dryRun } = connectEscrow(values);
+  const result = await client.createEscrow(
+    {
+      payer: keypair.publicKey(),
+      payee,
+      arbiter,
+      token: token as ContractId,
+      amount,
+      deadline: deadline.toString(),
+    },
+    dryRun ? { simulateOnly: true } : {},
+  );
+  if (dryRun) {
+    printWriteResult('create_escrow', result, true);
+    return 0;
+  }
+  const created = result as CreateEscrowResult;
+  console.log(`escrow id: ${created.id}`);
+  printWriteResult('create_escrow', created, false);
+  return 0;
+}
+
 async function show(values: CliValues, streamId: string): Promise<number> {
   const { client } = connect(values);
   const stream = await client.getStream(streamId);
@@ -195,31 +254,52 @@ async function cancel(values: CliValues, streamId: string): Promise<number> {
   return 0;
 }
 
+interface Connection {
+  keypair: Keypair;
+  networkPassphrase: string;
+  dryRun: boolean;
+  options: StreamsClientOptions;
+}
+
+function connectionOptions(values: CliValues): Connection {
+  const network = resolveNetwork(resolveNetworkName(values.network));
+  const keypair = Keypair.fromSecret(resolveSecretKey(values['secret-key']));
+  return {
+    keypair,
+    networkPassphrase: network.networkPassphrase,
+    dryRun: values['dry-run'] === true,
+    options: {
+      contractId: resolveContractId(values['contract-id']),
+      rpcUrl: network.sorobanRpcUrl,
+      networkPassphrase: network.networkPassphrase,
+      publicKey: keypair.publicKey(),
+      signTransaction: async (xdr, signingOptions) => {
+        const transaction = TransactionBuilder.fromXDR(xdr, signingOptions.networkPassphrase);
+        transaction.sign(keypair);
+        return transaction.toXDR();
+      },
+    },
+  };
+}
+
 function connect(values: CliValues): {
   client: StreamsClient;
   keypair: Keypair;
   networkPassphrase: string;
   dryRun: boolean;
 } {
-  const network = resolveNetwork(resolveNetworkName(values.network));
-  const keypair = Keypair.fromSecret(resolveSecretKey(values['secret-key']));
-  const client = new StreamsClient({
-    contractId: resolveContractId(values['contract-id']),
-    rpcUrl: network.sorobanRpcUrl,
-    networkPassphrase: network.networkPassphrase,
-    publicKey: keypair.publicKey(),
-    signTransaction: async (xdr, signingOptions) => {
-      const transaction = TransactionBuilder.fromXDR(xdr, signingOptions.networkPassphrase);
-      transaction.sign(keypair);
-      return transaction.toXDR();
-    },
-  });
-  return {
-    client,
-    keypair,
-    networkPassphrase: network.networkPassphrase,
-    dryRun: values['dry-run'] === true,
-  };
+  const { options, ...connection } = connectionOptions(values);
+  return { client: new StreamsClient(options), ...connection };
+}
+
+function connectEscrow(values: CliValues): {
+  client: EscrowClient;
+  keypair: Keypair;
+  networkPassphrase: string;
+  dryRun: boolean;
+} {
+  const { options, ...connection } = connectionOptions(values);
+  return { client: new EscrowClient(options), ...connection };
 }
 
 function printWriteResult(

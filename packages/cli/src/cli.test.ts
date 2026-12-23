@@ -2,9 +2,22 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Keypair, StrKey } from '@stellar/stellar-sdk';
 import { runCli } from './cli.js';
 
-/** What the mocked SDK saw: every cancel call. */
+/** What the mocked SDK saw: every cancel and escrow create call. */
 const sdk = vi.hoisted(() => ({
   cancels: [] as { id: string; opts: { simulateOnly?: boolean } }[],
+  escrowCreates: [] as {
+    params: {
+      payer: string;
+      payee: string;
+      arbiter: string;
+      token: string;
+      amount: string;
+      deadline: string;
+    };
+    opts: { simulateOnly?: boolean };
+  }[],
+  escrowClients: 0,
+  escrowId: 7n,
   failWith: undefined as Error | undefined,
 }));
 
@@ -26,12 +39,74 @@ vi.mock('@stellar-starter-kit/sdk', () => ({
       };
     }
   },
+  EscrowClient: class {
+    constructor() {
+      sdk.escrowClients += 1;
+    }
+
+    async createEscrow(
+      params: {
+        payer: string;
+        payee: string;
+        arbiter: string;
+        token: string;
+        amount: string;
+        deadline: string;
+      },
+      opts: { simulateOnly?: boolean },
+    ) {
+      sdk.escrowCreates.push({ params, opts });
+      if (sdk.failWith) throw sdk.failWith;
+      if (!opts.simulateOnly) return { id: sdk.escrowId, hash: 'c0ffee' };
+      return {
+        transaction: { toXDR: () => 'AAAA-simulated' },
+        minResourceFee: '1200',
+        cpuInsns: 2_000_000n,
+        memBytes: 4096n,
+        auth: [{}],
+      };
+    }
+  },
 }));
 
 const CONTRACT_ID = StrKey.encodeContract(Buffer.alloc(32, 7));
 const TOKEN_ID = 'CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC';
 const SECRET = Keypair.random().secret();
+const PAYEE = Keypair.random().publicKey();
+const ARBITER = Keypair.random().publicKey();
+const FUTURE_DEADLINE = '4000000000';
 const FLAGS = ['--contract-id', CONTRACT_ID, '--secret-key', SECRET];
+
+/** Escrow create arguments with every required option present. */
+function escrowArgs(omit?: string): string[] {
+  const pairs: Array<[string, string]> = [
+    ['--payee', PAYEE],
+    ['--arbiter', ARBITER],
+    ['--token', TOKEN_ID],
+    ['--amount', '5_000_000'],
+    ['--deadline', FUTURE_DEADLINE],
+  ];
+  return pairs.flatMap(([flag, value]) => (omit && flag === `--${omit}` ? [] : [flag, value]));
+}
+
+/** Copy of `args` with the value after `flag` replaced. */
+function withEscrowArg(args: string[], flag: string, value: string): string[] {
+  const copy = [...args];
+  copy[copy.indexOf(flag) + 1] = value;
+  return copy;
+}
+
+/** The SDK parameters the CLI should send for the default valid input. */
+function expectedEscrowParams() {
+  return {
+    payer: Keypair.fromSecret(SECRET).publicKey(),
+    payee: PAYEE,
+    arbiter: ARBITER,
+    token: TOKEN_ID,
+    amount: '5000000',
+    deadline: FUTURE_DEADLINE,
+  };
+}
 
 let out: string[];
 let err: string[];
@@ -44,6 +119,9 @@ beforeEach(() => {
   delete process.env.STREAMS_SECRET_KEY;
   delete process.env.STELLAR_SECRET_KEY;
   sdk.cancels.length = 0;
+  sdk.escrowCreates.length = 0;
+  sdk.escrowClients = 0;
+  sdk.escrowId = 7n;
   sdk.failWith = undefined;
   out = [];
   err = [];
@@ -239,5 +317,150 @@ describe('streams cancel', () => {
   it('is listed in --help', async () => {
     expect(await runCli(['--help'])).toBe(0);
     expect(out.join('\n')).toContain('cancel <stream-id> [options]');
+  });
+});
+
+describe('streams escrow-create', () => {
+  it('validates and sends the create_escrow parameters to the SDK', async () => {
+    expect(await runCli(['escrow-create', ...escrowArgs(), ...FLAGS])).toBe(0);
+    expect(sdk.escrowCreates).toEqual([{ params: expectedEscrowParams(), opts: {} }]);
+    expect(err).toEqual([]);
+  });
+
+  it('prints the created escrow id and transaction hash', async () => {
+    sdk.escrowId = 9_007_199_254_740_993n;
+    expect(await runCli(['escrow-create', ...escrowArgs(), ...FLAGS])).toBe(0);
+    expect(out).toEqual(['escrow id: 9007199254740993', 'create_escrow submitted: c0ffee']);
+    expect(err).toEqual([]);
+  });
+
+  it('accepts an ISO 8601 future deadline', async () => {
+    expect(
+      await runCli([
+        'escrow-create',
+        ...withEscrowArg(escrowArgs(), '--deadline', '2099-01-01T00:00:00Z'),
+        ...FLAGS,
+      ]),
+    ).toBe(0);
+    expect(sdk.escrowCreates[0]!.params.deadline).toBe('4070908800');
+  });
+
+  it.each([
+    ['payee', 'Missing required option --payee.'],
+    ['arbiter', 'Missing required option --arbiter.'],
+    ['token', 'Missing required option --token.'],
+    ['amount', 'Missing required option --amount.'],
+    ['deadline', 'Missing required option --deadline.'],
+  ])('rejects missing --%s before creating a client', async (flag, message) => {
+    expect(await runCli(['escrow-create', ...escrowArgs(flag), ...FLAGS])).toBe(1);
+    expect(err.join('\n')).toContain(message);
+    expect(out).toEqual([]);
+    expect(sdk.escrowClients).toBe(0);
+    expect(sdk.escrowCreates).toEqual([]);
+  });
+
+  it.each([
+    ['payee', 'not-an-address'],
+    ['arbiter', 'not-an-address'],
+    ['token', PAYEE],
+  ])('rejects an invalid %s address before creating a client', async (field, value) => {
+    expect(
+      await runCli([
+        'escrow-create',
+        ...withEscrowArg(escrowArgs(), `--${field}`, value),
+        ...FLAGS,
+      ]),
+    ).toBe(1);
+    expect(err.join('\n')).toContain(`Invalid ${field} "${value}"`);
+    expect(err.join('\n')).toContain(
+      field === 'token' ? 'C... contract address' : 'G... account address',
+    );
+    expect(out).toEqual([]);
+    expect(sdk.escrowClients).toBe(0);
+    expect(sdk.escrowCreates).toEqual([]);
+  });
+
+  it.each([
+    ['0', 'the amount must be positive'],
+    ['1.5', 'expected a positive whole number of base units'],
+    ['abc', 'expected a positive whole number of base units'],
+  ])('rejects invalid amount %s before creating a client', async (amount, message) => {
+    expect(
+      await runCli(['escrow-create', ...withEscrowArg(escrowArgs(), '--amount', amount), ...FLAGS]),
+    ).toBe(1);
+    expect(err.join('\n')).toContain(`Invalid amount "${amount}"`);
+    expect(err.join('\n')).toContain(message);
+    expect(out).toEqual([]);
+    expect(sdk.escrowClients).toBe(0);
+    expect(sdk.escrowCreates).toEqual([]);
+  });
+
+  it('rejects a deadline in the past before creating a client', async () => {
+    const past = String(Math.floor(Date.now() / 1000) - 60);
+    expect(
+      await runCli(['escrow-create', ...withEscrowArg(escrowArgs(), '--deadline', past), ...FLAGS]),
+    ).toBe(1);
+    expect(err.join('\n')).toContain('the escrow deadline must be in the future');
+    expect(sdk.escrowClients).toBe(0);
+    expect(sdk.escrowCreates).toEqual([]);
+  });
+
+  it('rejects an unparseable deadline before creating a client', async () => {
+    expect(
+      await runCli([
+        'escrow-create',
+        ...withEscrowArg(escrowArgs(), '--deadline', 'tomorrow'),
+        ...FLAGS,
+      ]),
+    ).toBe(1);
+    expect(err.join('\n')).toContain('Invalid timestamp');
+    expect(sdk.escrowClients).toBe(0);
+    expect(sdk.escrowCreates).toEqual([]);
+  });
+
+  it('validates the deadline before resolving the signing key or contract id', async () => {
+    const past = String(Math.floor(Date.now() / 1000) - 60);
+    // No --secret-key and no STREAMS_CONTRACT_ID: the deadline error must win.
+    expect(
+      await runCli(['escrow-create', ...withEscrowArg(escrowArgs(), '--deadline', past)]),
+    ).toBe(1);
+    expect(err.join('\n')).toContain('the escrow deadline must be in the future');
+    expect(err.join('\n')).not.toContain('Missing signing key');
+    expect(sdk.escrowClients).toBe(0);
+    expect(sdk.escrowCreates).toEqual([]);
+  });
+
+  it('simulates with --dry-run instead of signing and submitting', async () => {
+    expect(await runCli(['escrow-create', ...escrowArgs(), '--dry-run', ...FLAGS])).toBe(0);
+    expect(sdk.escrowCreates).toEqual([
+      { params: expectedEscrowParams(), opts: { simulateOnly: true } },
+    ]);
+    expect(JSON.parse(out.join('\n'))).toEqual({
+      method: 'create_escrow',
+      transactionXdr: 'AAAA-simulated',
+      minResourceFee: '1200',
+      cpuInsns: '2000000',
+      memBytes: '4096',
+      authEntries: 1,
+    });
+  });
+
+  it('reports a failed escrow transaction and exits 1', async () => {
+    sdk.failWith = new Error(
+      'Simulation of create_escrow failed: INVALID_DEADLINE (contract error #9)',
+    );
+    expect(await runCli(['escrow-create', ...escrowArgs(), ...FLAGS])).toBe(1);
+    expect(err).toEqual([
+      'streams: Simulation of create_escrow failed: INVALID_DEADLINE (contract error #9)',
+    ]);
+    expect(out).toEqual([]);
+  });
+
+  it('is listed in --help', async () => {
+    expect(await runCli(['--help'])).toBe(0);
+    expect(out.join('\n')).toContain(
+      'escrow-create --payee <G...> --arbiter <G...> --token <C...>',
+    );
+    expect(out.join('\n')).toContain('--deadline <time>');
   });
 });
